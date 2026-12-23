@@ -1,0 +1,167 @@
+
+name: NSGo Remote - Multi Platform Build
+
+on:
+  push:
+    branches:
+      - main
+    paths:
+      - 'app/**'
+      - '.github/workflows/build.yml'
+
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: nsgo-remote-build-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build:
+    name: Build macOS + Linux + iOS
+    runs-on: macos-15
+    timeout-minutes: 90
+
+    steps:
+      # 1. Checkout source
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      # 2. Install Go version specified in app/go.mod
+      - name: Setup Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: app/go.mod
+          cache: true
+          cache-dependency-path: app/go.sum
+
+      # 3. Check toolchain
+      - name: Check build environment
+        run: |
+          set -euo pipefail
+
+          echo "===== Go ====="
+          go version
+
+          echo "===== Xcode ====="
+          xcodebuild -version
+
+          echo "===== iOS SDK ====="
+          xcrun --sdk iphoneos --show-sdk-version
+
+          echo "===== Project ====="
+          cat app/nsgo.yaml
+
+      # 4. Build all requested targets in ONE invocation
+      - name: Build all platforms
+        working-directory: app
+        run: |
+          set -euo pipefail
+
+          go tool nsgo build \
+            -target macos,linux_x64,ios
+
+      # 5. Verify output directories and files
+      - name: Verify build artifacts
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RELEASE_DIR="app/dist/releases"
+
+          echo "===== Check output directory ====="
+
+          if [ ! -d "$RELEASE_DIR" ]; then
+            echo "ERROR: Release directory not found"
+            exit 1
+          fi
+
+          echo "===== List generated files ====="
+          find "$RELEASE_DIR" -maxdepth 2 -type f -print
+
+          echo "===== Check iOS IPA ====="
+
+          IPA_COUNT=$(find "$RELEASE_DIR" \
+            -maxdepth 1 -type f -iname '*ios*.ipa' | wc -l | tr -d ' ')
+
+          if [ "$IPA_COUNT" -lt 1 ]; then
+            echo "ERROR: iOS IPA not found"
+            exit 1
+          fi
+
+          echo "Found $IPA_COUNT iOS IPA file(s)"
+
+          echo "===== Check macOS package ====="
+
+          if ! find "$RELEASE_DIR" -maxdepth 1 \
+            -type f -iname '*.dmg' | grep -q .; then
+            echo "ERROR: macOS DMG not found"
+            exit 1
+          fi
+
+          echo "macOS DMG verified"
+
+          echo "===== Check Linux package ====="
+
+          if ! find "$RELEASE_DIR" -maxdepth 1 -type f \
+            \( -iname '*.deb' \
+            -o -iname '*.appimage' \
+            -o -iname '*.pkg.tar.gz' \) | grep -q .; then
+            echo "ERROR: Linux package not found"
+            exit 1
+          fi
+
+          echo "Linux package verified"
+
+      # 6. Inspect iOS provisioning profile
+      - name: Inspect iOS signing status
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RELEASE_DIR="app/dist/releases"
+
+          for IPA in "$RELEASE_DIR"/*ios*.ipa; do
+            [ -f "$IPA" ] || continue
+
+            echo "===== Inspect $IPA ====="
+
+            if unzip -l "$IPA" | grep -q 'embedded.mobileprovision'; then
+              echo "WARNING: Provisioning profile detected"
+            else
+              echo "No embedded provisioning profile detected"
+            fi
+          done
+
+          echo "No Apple distribution credentials configured."
+
+      # 7. Generate SHA256 manifest
+      - name: Generate SHA256 checksums
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          RELEASE_DIR="app/dist/releases"
+          MANIFEST="$RELEASE_DIR/SHA256SUMS.txt"
+
+          : > "$MANIFEST"
+
+          while IFS= read -r -d '' FILE; do
+            shasum -a 256 "$FILE" >> "$MANIFEST"
+          done < <(
+            find "$RELEASE_DIR" -maxdepth 1 -type f \
+              ! -name 'SHA256SUMS.txt' -print0
+          )
+
+          cat "$MANIFEST"
+
+      # 8. Upload all release files
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: NSGo-Remote-All-Platforms-${{ github.run_number }}
+          path: app/dist/releases/
+          if-no-files-found: error
+          retention-days: 14
